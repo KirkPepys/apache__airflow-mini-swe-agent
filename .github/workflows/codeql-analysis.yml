@@ -1,0 +1,176 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+---
+name: "CodeQL"
+
+on:  # yamllint disable-line rule:truthy
+  pull_request:
+    branches:
+      - main
+      - v[0-9]+-[0-9]+-test
+      - v[0-9]+-[0-9]+-stable
+      - chart/v[0-9]+-[0-9]+x-test
+      - chart/v[0-9]+-[0-9]+x-stable
+      - airflow-ctl/v[0-9]+-[0-9]+-test
+      - airflow-ctl/v[0-9]+-[0-9]+-stable
+  push:
+    branches:
+      - main
+      - v[0-9]+-[0-9]+-test
+      - v[0-9]+-[0-9]+-stable
+      - chart/v[0-9]+-[0-9]+x-test
+      - chart/v[0-9]+-[0-9]+x-stable
+      - airflow-ctl/v[0-9]+-[0-9]+-test
+      - airflow-ctl/v[0-9]+-[0-9]+-stable
+  schedule:
+    - cron: '0 2 * * *'
+
+permissions:
+  contents: read
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-languages:
+    name: Detect scan categories
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      languages: ${{ steps.detect.outputs.languages }}
+    steps:
+      - name: Detect scan categories
+        id: detect
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const ALL_LANGUAGES = [
+              "python",
+              "javascript-typescript",
+              "actions",
+              "go",
+              "java-kotlin",
+            ];
+            const changedFiles = [];
+
+            if (context.eventName === "schedule") {
+              core.setOutput("languages", JSON.stringify(ALL_LANGUAGES));
+              return;
+            }
+
+            if (context.eventName === "pull_request") {
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.payload.pull_request.number,
+                per_page: 100,
+              });
+              changedFiles.push(...files.map((file) => file.filename));
+            } else if (context.eventName === "push") {
+              try {
+                const response = await github.rest.repos.compareCommits({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  base: context.payload.before,
+                  head: context.payload.after,
+                });
+                changedFiles.push(...(response.data.files || []).map((file) => file.filename));
+              } catch (error) {
+                core.warning(`Unable to compare commits: ${error.message}`);
+              }
+
+              // The compare API returns at most 300 files, so treat an empty or
+              // truncated list as incomplete and analyze all languages.
+              if (changedFiles.length === 0 || changedFiles.length >= 300) {
+                core.setOutput("languages", JSON.stringify(ALL_LANGUAGES));
+                return;
+              }
+            } else {
+              core.setOutput("languages", JSON.stringify(ALL_LANGUAGES));
+              return;
+            }
+
+            const detected = new Set();
+            for (const file of changedFiles) {
+              const lowerPath = file.toLowerCase();
+              if (/\.(py|pyi)$/.test(lowerPath)) {
+                detected.add("python");
+              }
+              if (/\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|vue)$/.test(lowerPath)) {
+                detected.add("javascript-typescript");
+              }
+              if (
+                lowerPath.startsWith(".github/workflows/") ||
+                lowerPath.startsWith(".github/actions/")
+              ) {
+                detected.add("actions");
+              }
+              if (/\.go$/.test(lowerPath) || /(^|\/)go\.(mod|sum)$/.test(lowerPath)) {
+                detected.add("go");
+              }
+              if (/\.(java|kt|kts|gradle)$/.test(lowerPath)) {
+                detected.add("java-kotlin");
+              }
+            }
+
+            core.setOutput(
+              "languages",
+              JSON.stringify(ALL_LANGUAGES.filter((language) => detected.has(language))),
+            );
+
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    needs: detect-languages
+    if: needs.detect-languages.result == 'success' && needs.detect-languages.outputs.languages != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(needs.detect-languages.outputs.languages) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Set up JDK
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@1bcf9fb12cf4aa7d266a90ae39939e61372fe520  # v5.4.0
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+        with:
+          languages: ${{ matrix.language }}
+      - name: Autobuild
+        if: matrix.language != 'java-kotlin'
+        uses: github/codeql-action/autobuild@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+      - name: Build Java SDK
+        if: matrix.language == 'java-kotlin'
+        working-directory: java-sdk
+        run: ./gradlew :sdk:compileJava :sdk:compileTestJava
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+        with:
+          category: "/language:${{ matrix.language }}"
