@@ -33,4 +33,4 @@ jobs:
         with:
           persist-credentials: false
       - name: Run ASF allowlist check
-        uses: apache/infrastructure-actions/allowlist-check@4e9c961f587f72b170874b6f5cd4ac15f7f26eb8  # main
+        uses: apache/infrastructure-actions/allowlist-check@14250f125ab51beb5806860048600352c1c4e251  # main
